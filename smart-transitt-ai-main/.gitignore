@@ -1,0 +1,13 @@
+.venv/
+.venv-*/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+portal_users.csv
+node_modules/
+frontend/node_modules/
+frontend/dist/
+admin-panel/node_modules/
+admin-panel/dist/
