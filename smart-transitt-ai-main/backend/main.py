@@ -1,7 +1,11 @@
+import hashlib
 import logging
 import os
 import re
+import secrets
+import smtplib
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
@@ -15,6 +19,7 @@ from admin_auth import (
     ADMIN_COOKIE_NAME,
     admin_configuration,
     admin_subject,
+    admin_totp_secret,
 )
 from admin_routes import router as admin_router
 from auth import (
@@ -44,15 +49,29 @@ from safety_assistant import answer as answer_safety_question
 from safety_assistant import nearby_stations
 from schemas import (
     ChatMessageCreate,
+    AdminLogin,
     DriverTripComplete,
     DriverTripStart,
     ObservationCreate,
     ObservationDecision,
     ObservationReviewRequest,
+    PasswordResetComplete,
+    PasswordResetRequest,
     RoleTransitionRequest,
     UserLogin,
     UserRegister,
     UserRole,
+)
+from security import (
+    RESET_TOKEN_SECONDS,
+    clear_login_failures,
+    email_delivery_configured,
+    ensure_login_allowed,
+    password_reset_link,
+    record_device_login,
+    record_login_failure,
+    send_email,
+    verify_totp,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -61,6 +80,12 @@ LOGGER = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     validate_encryption_key()
+    if os.environ.get("APP_ENV") == "production":
+        if not email_delivery_configured():
+            raise RuntimeError("SMTP settings are required in production for account security email.")
+        admin_email, admin_password_hash = admin_configuration()
+        if admin_email and admin_password_hash and not admin_totp_secret():
+            raise RuntimeError("SMARTTRANSIT_ADMIN_TOTP_SECRET is required for production admin access.")
     yield
 
 
@@ -91,6 +116,35 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def security_headers_and_csrf(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if (
+        request.url.path.startswith("/api/")
+        and request.method not in {"GET", "HEAD", "OPTIONS"}
+        and origin
+        and origin not in cors_origins
+    ):
+        response = JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Request origin is not allowed."},
+        )
+    else:
+        response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(self)"
+    if request.url.path.startswith("/api/"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; frame-ancestors 'none'"
+        )
+    if os.environ.get("APP_ENV") == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
 
 app.include_router(admin_router)
 app.include_router(portal_router)
@@ -191,29 +245,50 @@ def health_check(db: Session = Depends(get_db)):
         "status": "ok",
         "database": "connected",
         "admin_configured": bool(email and password_hash),
+        "email_configured": email_delivery_configured(),
     }
 
 
 @app.post("/api/v1/admin/login")
-def login_admin(user_data: UserLogin, response: Response):
+def login_admin(
+    user_data: AdminLogin,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
     email, password_hash = admin_configuration()
     if email is None or password_hash is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Admin login is not configured. Run configure_admin.py locally.",
         )
+    totp_secret = admin_totp_secret()
+    if not totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin two-factor authentication is not configured. Run configure_admin.py.",
+        )
+    login_key = ensure_login_allowed(db, email, request)
     password_valid = verify_password(
         user_data.password,
         password_hash
         if str(user_data.email).casefold() == email.casefold()
         else DUMMY_PASSWORD_HASH,
     )
-    if not password_valid or str(user_data.email).casefold() != email.casefold():
+    second_factor_valid = verify_totp(totp_secret, user_data.totp_code)
+    if (
+        not password_valid
+        or str(user_data.email).casefold() != email.casefold()
+        or not second_factor_valid
+    ):
+        record_login_failure(db, login_key)
+        ensure_login_allowed(db, email, request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Email or password is incorrect.",
+            detail="Email, password, or authenticator code is incorrect.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    clear_login_failures(db, login_key)
     set_admin_session_cookie(response, create_access_token(admin_subject(email)))
     return {"status": "success", "admin_email": email}
 
@@ -356,9 +431,11 @@ def register_user(
 @app.post("/api/v1/auth/login")
 def login_user(
     user_data: UserLogin,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
 ):
+    login_key = ensure_login_allowed(db, str(user_data.email), request)
     user = db.execute(
         text(
             """
@@ -370,7 +447,9 @@ def login_user(
         {"email": str(user_data.email).lower()},
     ).mappings().first()
     stored_hash = user["password_hash"] if user is not None else DUMMY_PASSWORD_HASH
-    if not verify_password(user_data.password, stored_hash):
+    if not verify_password(user_data.password, stored_hash) or user is None:
+        record_login_failure(db, login_key)
+        ensure_login_allowed(db, str(user_data.email), request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Email or password is incorrect.",
@@ -382,7 +461,9 @@ def login_user(
             detail="Your account has been suspended by an administrator.",
         )
 
+    clear_login_failures(db, login_key)
     user_id = UUID(str(user["id"]))
+    record_device_login(db, user_id, str(user_data.email), request)
     profile = get_user_profile(db, user_id)
     token = create_access_token(user_id)
     set_session_cookie(response, token)
@@ -390,6 +471,110 @@ def login_user(
         "status": "success",
         "user": authenticated_user(user_id, profile),
     }
+
+
+@app.post("/api/v1/auth/password-reset/request", status_code=status.HTTP_202_ACCEPTED)
+def request_password_reset(
+    payload: PasswordResetRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    if not email_delivery_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password recovery email is not configured. Contact the administrator.",
+        )
+    email = str(payload.email)
+    reset_key = ensure_login_allowed(db, f"password-reset:{email}", request)
+    record_login_failure(db, reset_key)
+    ensure_login_allowed(db, f"password-reset:{email}", request)
+    user = db.execute(
+        text("SELECT id FROM users WHERE LOWER(email) = :email"),
+        {"email": email},
+    ).mappings().first()
+    if user:
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+        expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(
+            seconds=RESET_TOKEN_SECONDS
+        )
+        db.execute(
+            text("DELETE FROM auth_password_resets WHERE user_id = :user_id"),
+            {"user_id": user["id"]},
+        )
+        db.execute(
+            text(
+                "INSERT INTO auth_password_resets (token_hash, user_id, expires_at) "
+                "VALUES (:token_hash, :user_id, :expires_at)"
+            ),
+            {
+                "token_hash": token_hash,
+                "user_id": user["id"],
+                "expires_at": expires_at,
+            },
+        )
+        db.commit()
+        try:
+            send_email(
+                email,
+                "Reset your SmartTransit password",
+                "A password reset was requested for your SmartTransit account.\n\n"
+                "Use this one-time link within 30 minutes:\n"
+                f"{password_reset_link(raw_token)}\n\n"
+                "If you did not request this, you can ignore this message.",
+            )
+        except RuntimeError:
+            db.execute(
+                text("DELETE FROM auth_password_resets WHERE token_hash = :token_hash"),
+                {"token_hash": token_hash},
+            )
+            db.commit()
+            LOGGER.warning("Password-reset email not sent because SMTP is not configured.")
+        except (OSError, ValueError, smtplib.SMTPException):
+            db.execute(
+                text("DELETE FROM auth_password_resets WHERE token_hash = :token_hash"),
+                {"token_hash": token_hash},
+            )
+            db.commit()
+            LOGGER.exception("Unable to deliver password-reset email.")
+    return {
+        "message": (
+            "If the address belongs to an account, password-reset instructions "
+            "will be sent."
+        )
+    }
+
+
+@app.post("/api/v1/auth/password-reset/complete")
+def complete_password_reset(
+    payload: PasswordResetComplete,
+    db: Session = Depends(get_db),
+):
+    token_hash = hashlib.sha256(payload.token.encode("ascii")).hexdigest()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    lock_clause = " FOR UPDATE" if db.bind.dialect.name == "mysql" else ""
+    reset = db.execute(
+        text(
+            "SELECT user_id FROM auth_password_resets "
+            "WHERE token_hash = :token_hash AND expires_at > :now" + lock_clause
+        ),
+        {"token_hash": token_hash, "now": now},
+    ).mappings().first()
+    if not reset:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This password-reset link is invalid or expired.",
+        )
+    db.execute(
+        text("UPDATE users SET password_hash = :password_hash WHERE id = :user_id"),
+        {"password_hash": hash_password(payload.password), "user_id": reset["user_id"]},
+    )
+    db.execute(
+        text("DELETE FROM auth_password_resets WHERE token_hash = :token_hash"),
+        {"token_hash": token_hash},
+    )
+    db.commit()
+    return {"message": "Password updated. Sign in with your new password."}
 
 
 @app.post("/api/v1/auth/logout")

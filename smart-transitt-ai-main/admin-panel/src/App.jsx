@@ -123,6 +123,25 @@ export default function App() {
               <label>Password
                 <input name="password" type="password" required autoComplete="current-password" />
               </label>
+              <label>Authenticator code
+                <input
+                  name="totp_code"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]{6}"
+                  minLength="6"
+                  maxLength="6"
+                  required
+                  autoComplete="one-time-code"
+                  placeholder="6-digit code"
+                />
+              </label>
+              <p className="muted">Use the current code from your authenticator app.</p>
+              <p className="muted">
+                Lost your password or device? On .env-based deployments, run
+                backend\configure_admin.py to rotate credentials and enroll a new
+                authenticator. For hosted deployments, rotate the admin environment values.
+              </p>
               <button className="button button-primary full-button" disabled={busy}>
                 {busy ? "যাচাই হচ্ছে…" : "Admin Control Center-এ প্রবেশ →"}
               </button>

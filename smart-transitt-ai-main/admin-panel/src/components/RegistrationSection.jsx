@@ -185,8 +185,8 @@ export default function RegistrationSection({ notify }) {
                 <label>ফোন নম্বর<input name="phone" type="tel" required minLength="7" placeholder="+88017XXXXXXXX" /></label>
               </div>
               <div className="form-row-2">
-                <label>পাসওয়ার্ড (কমপক্ষে ১০ অক্ষর)<input name="password" type="password" required minLength="10" /></label>
-                <label>পাসওয়ার্ড নিশ্চিত করুন<input name="confirm_password" type="password" required minLength="10" /></label>
+                <label>পাসওয়ার্ড (কমপক্ষে ১২ অক্ষর)<input name="password" type="password" required minLength="12" /></label>
+                <label>পাসওয়ার্ড নিশ্চিত করুন<input name="confirm_password" type="password" required minLength="12" /></label>
               </div>
               <button className="button button-primary full-button" disabled={busy}>
                 {busy ? "নিবন্ধন হচ্ছে…" : "পুলিশ অ্যাকাউন্ট নিবন্ধন করুন →"}
@@ -241,8 +241,8 @@ export default function RegistrationSection({ notify }) {
                 <label>ফোন নম্বর<input name="phone" type="tel" required minLength="7" placeholder="+88018XXXXXXXX" /></label>
               </div>
               <div className="form-row-2">
-                <label>পাসওয়ার্ড (কমপক্ষে ১০ অক্ষর)<input name="password" type="password" required minLength="10" /></label>
-                <label>পাসওয়ার্ড নিশ্চিত করুন<input name="confirm_password" type="password" required minLength="10" /></label>
+                <label>পাসওয়ার্ড (কমপক্ষে ১২ অক্ষর)<input name="password" type="password" required minLength="12" /></label>
+                <label>পাসওয়ার্ড নিশ্চিত করুন<input name="confirm_password" type="password" required minLength="12" /></label>
               </div>
               <button className="button button-primary full-button" disabled={busy}>
                 {busy ? "নিবন্ধন হচ্ছে…" : "বাস চালক নিবন্ধন করুন →"}
@@ -339,8 +339,8 @@ export default function RegistrationSection({ notify }) {
                     <label>চালকের ফোন<input name="driver_phone" type="tel" required minLength="7" placeholder="+88019XXXXXXXX" /></label>
                   </div>
                   <div className="form-row-2">
-                    <label>চালকের পাসওয়ার্ড (১০+ অক্ষর)<input name="driver_password" type="password" required minLength="10" /></label>
-                    <label>পাসওয়ার্ড নিশ্চিত করুন<input name="driver_confirm_password" type="password" required minLength="10" /></label>
+                    <label>চালকের পাসওয়ার্ড (১২+ অক্ষর)<input name="driver_password" type="password" required minLength="12" /></label>
+                    <label>পাসওয়ার্ড নিশ্চিত করুন<input name="driver_confirm_password" type="password" required minLength="12" /></label>
                   </div>
                 </>
               ) : (

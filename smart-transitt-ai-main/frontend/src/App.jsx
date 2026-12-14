@@ -157,6 +157,11 @@ export default function App() {
 }
 
 function Landing({ portal, setPortal, authMode, setAuthMode, publicOverview, onSignedIn, notify }) {
+  const [resetToken, setResetToken] = useState(
+    () => new URLSearchParams(window.location.search).get("reset_token"),
+  );
+  const [recoveryMode, setRecoveryMode] = useState(false);
+
   return (
     <div className="landing-grid">
       <section className="welcome-panel">
@@ -206,15 +211,33 @@ function Landing({ portal, setPortal, authMode, setAuthMode, publicOverview, onS
         </div>
         <div className="selected-portal-note"><span className="mini-shield">✓</span>{PORTALS[portal].description}</div>
 
-        {authMode === "login" ? (
+        {resetToken ? (
+          <ResetPasswordForm
+            token={resetToken}
+            notify={notify}
+            onComplete={() => {
+              window.history.replaceState({}, "", "/#login");
+              setResetToken(null);
+              setRecoveryMode(false);
+              setAuthMode("login");
+            }}
+          />
+        ) : recoveryMode ? (
+          <PasswordRecoveryForm notify={notify} />
+        ) : authMode === "login" ? (
           <LoginForm portal={portal} onSignedIn={onSignedIn} notify={notify} />
         ) : (
           <RegisterForm onSignedIn={onSignedIn} notify={notify} />
         )}
         <div className="auth-switch">
-          {portal === "CITIZEN" && (
+          {recoveryMode ? (
+            <>মনে পড়েছে? <button onClick={() => setRecoveryMode(false)}>প্রবেশ করুন</button></>
+          ) : !resetToken && portal === "CITIZEN" && (
             authMode === "login" ? (
-              <>নতুন নাগরিক? <button onClick={() => setAuthMode("register")}>অ্যাকাউন্ট খুলুন</button></>
+              <>
+                <button onClick={() => setRecoveryMode(true)}>পাসওয়ার্ড ভুলে গেছেন?</button>
+                {" · "}নতুন নাগরিক? <button onClick={() => setAuthMode("register")}>অ্যাকাউন্ট খুলুন</button>
+              </>
             ) : (
               <>আগে থেকেই অ্যাকাউন্ট আছে? <button onClick={() => setAuthMode("login")}>প্রবেশ করুন</button></>
             )
@@ -268,6 +291,82 @@ function LoginForm({ portal, onSignedIn, notify }) {
   );
 }
 
+function PasswordRecoveryForm({ notify }) {
+  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    const values = Object.fromEntries(new FormData(event.currentTarget));
+    try {
+      const result = await api("/api/v1/auth/password-reset/request", {
+        method: "POST",
+        body: JSON.stringify(values),
+      });
+      setSent(true);
+      notify(result.message);
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="form-stack" onSubmit={submit}>
+      <p className="muted">আপনার অ্যাকাউন্টের ইমেইল দিন। নিবন্ধিত হলে ৩০ মিনিটের জন্য বৈধ একটি রিসেট লিংক পাঠানো হবে।</p>
+      <label>ইমেইল
+        <input name="email" type="email" required maxLength="255" autoComplete="email" />
+      </label>
+      <button className="button button-primary full-button" disabled={busy || sent}>
+        {busy ? "পাঠানো হচ্ছে…" : sent ? "অনুরোধ পাঠানো হয়েছে" : "রিসেট লিংক পাঠান"}
+      </button>
+    </form>
+  );
+}
+
+function ResetPasswordForm({ token, notify, onComplete }) {
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.currentTarget));
+    if (values.password !== values.confirm_password) {
+      notify("দুইবার দেওয়া পাসওয়ার্ড এক নয়।", true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api("/api/v1/auth/password-reset/complete", {
+        method: "POST",
+        body: JSON.stringify({ token, password: values.password }),
+      });
+      notify(result.message);
+      onComplete();
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="form-stack" onSubmit={submit}>
+      <p className="muted">নতুন পাসওয়ার্ড কমপক্ষে ১২ অক্ষরের হতে হবে।</p>
+      <label>নতুন পাসওয়ার্ড
+        <input name="password" type="password" required minLength="12" maxLength="128" autoComplete="new-password" />
+      </label>
+      <label>পাসওয়ার্ড নিশ্চিত করুন
+        <input name="confirm_password" type="password" required minLength="12" maxLength="128" autoComplete="new-password" />
+      </label>
+      <button className="button button-primary full-button" disabled={busy}>
+        {busy ? "আপডেট হচ্ছে…" : "পাসওয়ার্ড আপডেট করুন"}
+      </button>
+    </form>
+  );
+}
+
 function RegisterForm({ onSignedIn, notify }) {
   const [busy, setBusy] = useState(false);
 
@@ -304,11 +403,11 @@ function RegisterForm({ onSignedIn, notify }) {
       <label>মোবাইল নম্বর
         <input name="phone" type="tel" required minLength="7" maxLength="30" autoComplete="tel" placeholder="+8801XXXXXXXXX" />
       </label>
-      <label>পাসওয়ার্ড <span className="field-hint">কমপক্ষে ১০ অক্ষর</span>
-        <input name="password" type="password" required minLength="10" maxLength="128" autoComplete="new-password" placeholder="শক্তিশালী পাসওয়ার্ড দিন" />
+      <label>পাসওয়ার্ড <span className="field-hint">কমপক্ষে ১২ অক্ষর</span>
+        <input name="password" type="password" required minLength="12" maxLength="128" autoComplete="new-password" placeholder="শক্তিশালী পাসওয়ার্ড দিন" />
       </label>
       <label>পাসওয়ার্ড নিশ্চিত করুন
-        <input name="confirm_password" type="password" required minLength="10" maxLength="128" autoComplete="new-password" placeholder="আবার পাসওয়ার্ড লিখুন" />
+        <input name="confirm_password" type="password" required minLength="12" maxLength="128" autoComplete="new-password" placeholder="আবার পাসওয়ার্ড লিখুন" />
       </label>
       <button className="button button-primary full-button" disabled={busy}>
         {busy ? "অ্যাকাউন্ট তৈরি হচ্ছে…" : "নাগরিক অ্যাকাউন্ট তৈরি"}<span>→</span>

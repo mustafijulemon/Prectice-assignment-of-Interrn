@@ -27,17 +27,47 @@ SmartTransit is now structured as **3 completely separated applications**:
    .\.venv\Scripts\python.exe -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
    ```
 
-4. Apply MySQL migrations (`001`, `002`, `003`):
+4. Configure SMTP for password recovery and new-browser alerts by setting
+   `SMARTTRANSIT_SMTP_HOST`, `SMARTTRANSIT_SMTP_PORT` (normally `587`),
+   `SMARTTRANSIT_SMTP_FROM`, `SMARTTRANSIT_SMTP_USERNAME`, and
+   `SMARTTRANSIT_SMTP_PASSWORD` in `.env`. Use a mail-provider app password;
+   never commit live credentials. Set `SMARTTRANSIT_USER_FRONTEND_URL` to the
+   public portal URL when deploying.
+
+5. Apply MySQL migrations (`001` through `004`):
 
    ```powershell
    .\.venv\Scripts\python.exe backend\apply_migrations.py
    ```
 
-5. Configure Admin password (once):
+6. Configure the Admin password and authenticator (once):
 
    ```powershell
    .\.venv\Scripts\python.exe backend\configure_admin.py
    ```
+
+   The command stores a PBKDF2 password hash and a new TOTP secret in `.env`,
+   then prints an `otpauth://` URI. Add that URI to an authenticator app before
+   signing in. Keep the URI private; rerunning the setup rotates both the admin
+   password and second factor. Admin sign-in locks for 15 minutes after three
+   failed attempts.
+
+## Account security
+
+- Citizen and staff passwords must be at least 12 characters; admin passwords
+  must be at least 14. Passwords are stored as PBKDF2-HMAC-SHA256 hashes.
+- Sign-in is temporarily locked for 15 minutes after three failed attempts
+  from the same client address for that account.
+- Admin access requires a current six-digit TOTP authenticator code.
+- Citizen password-reset links are single-use and expire after 30 minutes.
+  SMTP must be configured for password recovery and new-browser email alerts.
+- Session cookies are HttpOnly and SameSite=Strict; production cookies are
+  Secure. Unsafe API requests with an untrusted browser Origin are rejected.
+- API and Vercel-hosted frontend responses include security headers, including
+  a content security policy. Database operations use bound parameters, and
+  React renders user-provided text as escaped content.
+- Production startup fails fast if SMTP delivery is not configured, or if an
+  enabled admin account has no TOTP secret.
 
 ## Running the 3 Separated Services (2 Frontend URLs + 1 API Backend)
 

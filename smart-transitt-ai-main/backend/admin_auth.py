@@ -14,6 +14,10 @@ def admin_configuration() -> tuple[str | None, str | None]:
     return email, password_hash
 
 
+def admin_totp_secret() -> str | None:
+    return os.environ.get("SMARTTRANSIT_ADMIN_TOTP_SECRET", "").strip() or None
+
+
 def admin_subject(email: str) -> UUID:
     return uuid5(NAMESPACE_URL, f"smarttransit-admin:{email.casefold()}")
 

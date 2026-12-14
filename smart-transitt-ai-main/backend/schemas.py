@@ -85,7 +85,7 @@ class UserRegister(BaseModel):
     email: str = Field(min_length=5, max_length=255)
     phone: str = Field(min_length=7, max_length=30)
     profile_image_url: HttpUrl | None = None
-    password: str = Field(min_length=10, max_length=128)
+    password: str = Field(min_length=12, max_length=128)
 
     @field_validator("email")
     @classmethod
@@ -101,6 +101,24 @@ class UserLogin(BaseModel):
     @classmethod
     def check_email(cls, v: str) -> str:
         return validate_email_address(v)
+
+
+class AdminLogin(UserLogin):
+    totp_code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class PasswordResetRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v: str) -> str:
+        return validate_email_address(v)
+
+
+class PasswordResetComplete(BaseModel):
+    token: str = Field(min_length=32, max_length=256, pattern=r"^[A-Za-z0-9_-]+$")
+    password: str = Field(min_length=12, max_length=128)
 
 
 class StaffAccountCreate(UserRegister):
@@ -156,8 +174,8 @@ class AmbulanceCreate(BaseModel):
             self.driver_email = validate_email_address(self.driver_email)
             if not self.driver_phone or len(self.driver_phone.strip()) < 7:
                 raise ValueError("Driver phone is required when creating an ambulance driver account.")
-            if not self.driver_password or len(self.driver_password) < 10:
-                raise ValueError("Driver password must be at least 10 characters.")
+            if not self.driver_password or len(self.driver_password) < 12:
+                raise ValueError("Driver password must be at least 12 characters.")
         return self
 
 

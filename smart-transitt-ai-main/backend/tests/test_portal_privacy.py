@@ -1,5 +1,6 @@
 import base64
 import os
+import re
 import secrets
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,10 @@ os.environ.setdefault(
 )
 
 from database import adapt_mysql_uuids, get_db
+import main
 from main import app
+import security
+from security import totp_code
 
 
 class PortalPrivacyTests(unittest.TestCase):
@@ -50,6 +54,38 @@ class PortalPrivacyTests(unittest.TestCase):
                         badge_number TEXT, assigned_zone TEXT,
                         license_number TEXT, assigned_vehicle TEXT,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    CREATE TABLE auth_login_attempts (
+                        login_key TEXT PRIMARY KEY, failed_attempts INTEGER NOT NULL,
+                        locked_until TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    CREATE TABLE auth_password_resets (
+                        token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+                        expires_at TIMESTAMP NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    CREATE TABLE auth_known_devices (
+                        user_id TEXT NOT NULL, device_hash TEXT NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (user_id, device_hash)
                     )
                     """
                 )
@@ -205,6 +241,12 @@ class PortalPrivacyTests(unittest.TestCase):
     def tearDown(self):
         self.client.close()
         with self.engine.begin() as connection:
+            for table in (
+                "auth_known_devices",
+                "auth_password_resets",
+                "auth_login_attempts",
+            ):
+                connection.execute(text(f"DELETE FROM {table}"))
             connection.execute(text("DELETE FROM chat_messages"))
             connection.execute(text("DELETE FROM police_stations"))
             connection.execute(text("DELETE FROM user_game_profiles"))
@@ -250,6 +292,120 @@ class PortalPrivacyTests(unittest.TestCase):
         history = self.client.get("/api/v1/chat/history")
         self.assertEqual(len(history.json()["messages"]), 2)
         self.assertEqual(history.json()["messages"][0]["content"], "জরুরি অবস্থায় কী করব?")
+
+    def test_registration_rejects_short_passwords(self):
+        response = self.client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Test Citizen",
+                "email": "citizen@example.com",
+                "phone": "+8801700000001",
+                "password": "short-pass",
+            },
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_sign_in_locks_after_three_failed_passwords(self):
+        registration = self.register()
+        self.assertEqual(registration.status_code, 201, registration.text)
+        payload = {"email": "citizen@example.com", "password": "incorrect-password"}
+
+        self.assertEqual(self.client.post("/api/v1/auth/login", json=payload).status_code, 401)
+        self.assertEqual(self.client.post("/api/v1/auth/login", json=payload).status_code, 401)
+        third_attempt = self.client.post("/api/v1/auth/login", json=payload)
+
+        self.assertEqual(third_attempt.status_code, 429)
+        self.assertIn("retry-after", third_attempt.headers)
+        still_locked = self.client.post(
+            "/api/v1/auth/login",
+            json={"email": "citizen@example.com", "password": "a-strong-password"},
+        )
+        self.assertEqual(still_locked.status_code, 429)
+
+    def test_password_reset_link_is_single_use_and_updates_hash(self):
+        registration = self.register()
+        self.assertEqual(registration.status_code, 201, registration.text)
+        with patch.dict(
+            os.environ,
+            {
+                "SMARTTRANSIT_SMTP_HOST": "smtp.example.test",
+                "SMARTTRANSIT_SMTP_FROM": "no-reply@example.test",
+            },
+        ):
+            with patch.object(main, "send_email") as send_email:
+                requested = self.client.post(
+                    "/api/v1/auth/password-reset/request",
+                    json={"email": "citizen@example.com"},
+                )
+        self.assertEqual(requested.status_code, 202, requested.text)
+        token_match = re.search(
+            r"reset_token=([A-Za-z0-9_-]+)", send_email.call_args.args[2]
+        )
+        self.assertIsNotNone(token_match)
+        token = token_match.group(1)
+
+        reset = self.client.post(
+            "/api/v1/auth/password-reset/complete",
+            json={"token": token, "password": "a-new-strong-password"},
+        )
+        self.assertEqual(reset.status_code, 200, reset.text)
+        reused = self.client.post(
+            "/api/v1/auth/password-reset/complete",
+            json={"token": token, "password": "another-new-password"},
+        )
+        self.assertEqual(reused.status_code, 400)
+        with patch.object(main, "send_email"):
+            login = self.client.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": "citizen@example.com",
+                    "password": "a-new-strong-password",
+                },
+            )
+        self.assertEqual(login.status_code, 200, login.text)
+
+    def test_new_browser_sign_in_sends_email_only_once_per_device(self):
+        registration = self.register()
+        self.assertEqual(registration.status_code, 201, registration.text)
+        login = {
+            "email": "citizen@example.com",
+            "password": "a-strong-password",
+        }
+        with patch.object(security, "send_email") as send_email:
+            first = self.client.post(
+                "/api/v1/auth/login",
+                json=login,
+                headers={"X-Device-ID": "browser-one"},
+            )
+            same_device = self.client.post(
+                "/api/v1/auth/login",
+                json=login,
+                headers={"X-Device-ID": "browser-one"},
+            )
+            new_device = self.client.post(
+                "/api/v1/auth/login",
+                json=login,
+                headers={"X-Device-ID": "browser-two"},
+            )
+        self.assertEqual([first.status_code, same_device.status_code, new_device.status_code], [200, 200, 200])
+        self.assertEqual(send_email.call_count, 2)
+
+    def test_cross_origin_mutations_are_rejected(self):
+        response = self.client.post(
+            "/api/v1/auth/register",
+            headers={"Origin": "https://untrusted.example"},
+            json={
+                "full_name": "Test Citizen",
+                "email": "citizen@example.com",
+                "phone": "+8801700000001",
+                "password": "a-strong-password",
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            response.headers["content-security-policy"],
+            "default-src 'none'; frame-ancestors 'none'",
+        )
 
     def test_nearby_lookup_uses_verified_local_stations(self):
         response = self.register()
@@ -343,6 +499,7 @@ class PortalPrivacyTests(unittest.TestCase):
             "SMARTTRANSIT_ADMIN_PASSWORD_HASH": hash_password(
                 "a-private-admin-password"
             ),
+            "SMARTTRANSIT_ADMIN_TOTP_SECRET": "JBSWY3DPEHPK3PXP",
         }
         account = {
             "user_role": "POLICE",
@@ -360,15 +517,29 @@ class PortalPrivacyTests(unittest.TestCase):
                 json={
                     "email": "admin@example.com",
                     "password": "wrong-admin-password",
+                    "totp_code": totp_code(admin_settings["SMARTTRANSIT_ADMIN_TOTP_SECRET"]),
                 },
             )
             self.assertEqual(wrong_password.status_code, 401)
+
+            valid_code = totp_code(admin_settings["SMARTTRANSIT_ADMIN_TOTP_SECRET"])
+            invalid_code = f"{(int(valid_code) + 1) % 1_000_000:06d}"
+            wrong_second_factor = self.client.post(
+                "/api/v1/admin/login",
+                json={
+                    "email": "admin@example.com",
+                    "password": "a-private-admin-password",
+                    "totp_code": invalid_code,
+                },
+            )
+            self.assertEqual(wrong_second_factor.status_code, 401)
 
             login = self.client.post(
                 "/api/v1/admin/login",
                 json={
                     "email": "admin@example.com",
                     "password": "a-private-admin-password",
+                    "totp_code": totp_code(admin_settings["SMARTTRANSIT_ADMIN_TOTP_SECRET"]),
                 },
             )
             self.assertEqual(login.status_code, 200, login.text)
@@ -398,6 +569,7 @@ class PortalPrivacyTests(unittest.TestCase):
             "SMARTTRANSIT_ADMIN_PASSWORD_HASH": hash_password(
                 "a-private-admin-password"
             ),
+            "SMARTTRANSIT_ADMIN_TOTP_SECRET": "JBSWY3DPEHPK3PXP",
         }
         with patch.dict(os.environ, admin_settings):
             login = self.client.post(
@@ -405,6 +577,7 @@ class PortalPrivacyTests(unittest.TestCase):
                 json={
                     "email": "admin@example.com",
                     "password": "a-private-admin-password",
+                    "totp_code": totp_code(admin_settings["SMARTTRANSIT_ADMIN_TOTP_SECRET"]),
                 },
             )
             self.assertEqual(login.status_code, 200, login.text)

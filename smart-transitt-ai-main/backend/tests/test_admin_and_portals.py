@@ -19,6 +19,7 @@ os.environ.setdefault(
 
 from database import adapt_mysql_uuids, get_db
 from main import app
+from security import totp_code
 
 
 class AdminAndPortalsTests(unittest.TestCase):
@@ -44,6 +45,38 @@ class AdminAndPortalsTests(unittest.TestCase):
                         badge_number TEXT, assigned_zone TEXT,
                         license_number TEXT, assigned_vehicle TEXT,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE auth_login_attempts (
+                        login_key TEXT PRIMARY KEY, failed_attempts INTEGER NOT NULL,
+                        locked_until TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE auth_password_resets (
+                        token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+                        expires_at TIMESTAMP NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE auth_known_devices (
+                        user_id TEXT NOT NULL, device_hash TEXT NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (user_id, device_hash)
                     )
                     """
                 )
@@ -223,6 +256,8 @@ class AdminAndPortalsTests(unittest.TestCase):
         self.user_client.close()
         self.amb_client.close()
         with self.engine.begin() as conn:
+            for tbl in ("auth_known_devices", "auth_password_resets", "auth_login_attempts"):
+                conn.execute(text(f"DELETE FROM {tbl}"))
             for tbl in (
                 "system_announcements",
                 "driver_checklists",
@@ -241,11 +276,16 @@ class AdminAndPortalsTests(unittest.TestCase):
         admin_env = {
             "SMARTTRANSIT_ADMIN_EMAIL": "admin@example.com",
             "SMARTTRANSIT_ADMIN_PASSWORD_HASH": hash_password("super-secret-admin-pw"),
+            "SMARTTRANSIT_ADMIN_TOTP_SECRET": "JBSWY3DPEHPK3PXP",
         }
         with patch.dict(os.environ, admin_env):
             login = self.admin_client.post(
                 "/api/v1/admin/login",
-                json={"email": "admin@example.com", "password": "super-secret-admin-pw"},
+                json={
+                    "email": "admin@example.com",
+                    "password": "super-secret-admin-pw",
+                    "totp_code": totp_code(admin_env["SMARTTRANSIT_ADMIN_TOTP_SECRET"]),
+                },
             )
             self.assertEqual(login.status_code, 200, login.text)
 
